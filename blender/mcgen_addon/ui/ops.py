@@ -42,6 +42,17 @@ def ensure_seeds(s):
             setattr(s, f, str(seeds.random_seed()))
 
 
+def resolve_view_auto(s, nx, nz):
+    """(чанков на объект, режим LOD, радиус полной детализации) с подстановкой «Auto» по размеру области и памяти (core/sysinfo.py)."""
+    cpo = sysinfo.auto_chunks_per_object(nx * nz) if s.chunks_per_object == 'AUTO' else int(s.chunks_per_object)
+    lod_mode, lod_near = s.lod_mode, s.lod_near
+    if lod_mode == 'AUTO':
+        lod_mode, near = sysinfo.auto_lod(s.dimension, nx, nz, s.greedy_merge, cpo)
+        if near is not None:
+            lod_near = near
+    return cpo, lod_mode, lod_near
+
+
 def collect_params(scene, prefs=None):
     s = scene.mcgen
     ensure_seeds(s)
@@ -52,8 +63,9 @@ def collect_params(scene, prefs=None):
         sd = seeds.domains(None, 'SPLIT', (s.seed_climate, s.seed_terrain, s.seed_structures, s.seed_features))
     cx0, cz0, nx, nz = s.area_chunks()
     gpu_mod.configure_for_area(nx * nz)    # Auto: рельеф на видеокарте — только для областей, где она быстрее процессора
-    view = {'tint_biomes': s.tint_biomes, 'water_style': s.water_style, 'chunks_per_object': int(s.chunks_per_object), 'greedy_merge': s.greedy_merge,
-            'lod_mode': s.lod_mode, 'lod_near': s.lod_near, 'pixel_style': s.pixel_style, 'pbr': s.pbr, 'y_min': s.y_min, 'y_max': s.y_max, 'crop': s.crop_box()}
+    cpo, lod_mode, lod_near = resolve_view_auto(s, nx, nz)
+    view = {'tint_biomes': s.tint_biomes, 'water_style': s.water_style, 'chunks_per_object': cpo, 'greedy_merge': s.greedy_merge,
+            'lod_mode': lod_mode, 'lod_near': lod_near, 'pixel_style': s.pixel_style, 'pbr': s.pbr, 'y_min': s.y_min, 'y_max': s.y_max, 'crop': s.crop_box()}
     return P.GenParams(
         version=s.version, dimension=s.dimension, preset=s.preset, seeds=tuple(sd),
         tweaks=s.tweaks_changed() if s.use_tweaks else (), cx0=cx0, cz0=cz0, nx=nx, nz=nz,
@@ -244,10 +256,13 @@ class _GenerateBase(McGenPumpOperator):
         scene = context.scene
         prefs = props.get_prefs(context)
         params = collect_params(scene, prefs)
-        ok, need, limit = sysinfo.check_fits(params.dimension, params.nx, params.nz)
+        v = dict(params.view)
+        _faces, scene_bytes = sysinfo.scene_estimate(params.dimension, params.nx, params.nz, v.get('greedy_merge', True), v.get('lod_mode', 'OFF'),
+                                                     v.get('lod_near', 16), v.get('chunks_per_object', 1))
+        ok, need, limit = sysinfo.check_fits(params.dimension, params.nx, params.nz, scene_bytes)
         if not ok:
-            self.report({'ERROR'}, rpt('The voxel data of {n} chunks needs about {need:.1f} GB, more than 60% of the RAM ({limit:.1f} GB): choose a smaller area',
-                                       n=params.nx * params.nz, need=need / 2**30, limit=limit / 2**30))
+            self.report({'ERROR'}, rpt('The world of {n} chunks needs about {need:.1f} GB (voxels and scene), more than 75% of the RAM ({limit:.1f} GB): '
+                                       'choose a smaller area or the distant LOD', n=params.nx * params.nz, need=need / 2**30, limit=limit / 2**30))
             return None
         po, ao = resource_overrides(prefs)
         job = jobs.GenerateJob(scene, params, mode=self.mode, skey=scene.name, pack_override=po, assets_override=ao,
@@ -331,6 +346,39 @@ class MCGEN_OT_edit_reset(Operator):
         sess = jobs.session(context.scene.name)
         if sess.region is not None:
             return bpy.ops.mcgen.generate('EXEC_DEFAULT')
+        return {'FINISHED'}
+
+
+def scene_builder(context):
+    """SceneBuilder последней сборки сцены (основной приёмник W4) или None (запасной предпросмотр, сцены нет)."""
+    sink = jobs.session(context.scene.name).sink
+    return getattr(sink, '_sb', None)
+
+
+class MCGEN_OT_lod_focus(Operator):
+    bl_idname = 'mcgen.lod_focus'
+    bl_label = 'Full Detail Here'
+    bl_description = ('Move the center of the full-detail range to the 3D cursor: the chunks around it are rebuilt in full detail, '
+                      'the ones left behind switch to the distant LOD (only with Distant LOD; the voxels are complete everywhere)')
+
+    @classmethod
+    def poll(cls, context):
+        sb = scene_builder(context)
+        return sb is not None and bool(getattr(sb.vs, 'lod', False)) and bool(sb.groups) and not busy()
+
+    def execute(self, context):
+        import math
+        sb = scene_builder(context)
+        loc = context.scene.cursor.location
+        k = float(getattr(sb.vs, 'scale', 1.0)) or 1.0
+        cx, cz = math.floor(loc.x / k / 16), math.floor(-loc.y / k / 16)          # Blender = (x, −z, y), сцена в абсолютных координатах мира
+        if sb.region is not None:
+            x0, z0, nx, nz = sb.region
+            cx, cz = min(max(cx, x0), x0 + nx - 1), min(max(cz, z0), z0 + nz - 1)
+        t0 = time.perf_counter()
+        n = sb.set_lod_center(cx, cz)
+        self.report({'INFO'}, rpt('Full detail around chunk {cx}, {cz}: {n} groups rebuilt in {t:.1f} s', cx=cx, cz=cz, n=n, t=time.perf_counter() - t0))
+        tag_redraw(context)
         return {'FINISHED'}
 
 
@@ -794,7 +842,7 @@ class MCGEN_OT_reset_tweaks(Operator):
         return {'FINISHED'}
 
 
-classes = (MCGEN_OT_generate, MCGEN_OT_update_layers, MCGEN_OT_load_voxels, MCGEN_OT_edit_reset, MCGEN_OT_cancel, MCGEN_OT_clear, MCGEN_OT_biome_map, MCGEN_OT_prepare_resources,
+classes = (MCGEN_OT_generate, MCGEN_OT_update_layers, MCGEN_OT_lod_focus, MCGEN_OT_load_voxels, MCGEN_OT_edit_reset, MCGEN_OT_cancel, MCGEN_OT_clear, MCGEN_OT_biome_map, MCGEN_OT_prepare_resources,
            MCGEN_OT_detect_jars, MCGEN_OT_check_java, MCGEN_OT_refresh_versions, MCGEN_OT_download_jars, MCGEN_OT_open_cache,
            MCGEN_OT_clear_cache, MCGEN_OT_random_seed, MCGEN_OT_structure_markers, MCGEN_OT_reset_tweaks, MCGEN_OT_gpu_selftest, MCGEN_OT_gpu_benchmark, MCGEN_OT_build_gpu)
 

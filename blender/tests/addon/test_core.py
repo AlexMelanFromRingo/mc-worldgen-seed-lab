@@ -1478,11 +1478,20 @@ class SysInfoTests(unittest.TestCase):
         self.assertEqual(sysinfo.estimate_bytes('minecraft:overworld', 1, 1), 384 * 256 * 2 + 96 * 16 + 4 * 256 * 2)
         ok, need, limit = sysinfo.check_fits('minecraft:overworld', 32, 32)
         self.assertTrue(ok)
-        self.assertLess(need, 300 * 2**20)
+        self.assertLess(need, 1200 * 2**20)                      # воксели 32×32 (≈ 0,2 ГБ номинала) + база Blender
         ok, need, limit = sysinfo.check_fits('minecraft:overworld', 512, 512)
         if limit is not None:
             self.assertEqual(ok, need <= limit)
-        self.assertGreater(need, 40 * 2**30)
+        self.assertGreater(need, 30 * 2**30)                     # 512×512: ≈ 52 ГБ номинала, пик генерации ≈ 0,7 номинала
+        # сцена учитывается: полная детализация 256×256 не помещается в бюджет граней, «Auto» включает LOD
+        self.assertEqual(sysinfo.auto_lod('minecraft:overworld', 8, 8), ('OFF', None))
+        mode, near = sysinfo.auto_lod('minecraft:overworld', 256, 256, True, 8, ram=32 * 2**30)
+        self.assertEqual(mode, 'HEIGHTMAP')
+        faces, _b = sysinfo.scene_estimate('minecraft:overworld', 256, 256, True, mode, near, 8)
+        full_faces = (2 * near + 1 + 14) ** 2 * sysinfo.faces_per_chunk('minecraft:overworld')
+        self.assertLessEqual(full_faces, sysinfo.face_budget(32 * 2**30))
+        self.assertLess(faces, 256 * 256 * sysinfo.faces_per_chunk('minecraft:overworld') / 4)
+        self.assertEqual([sysinfo.auto_chunks_per_object(n * n) for n in (8, 16, 32, 64, 256)], [1, 1, 2, 4, 8])
         self.assertTrue(sysinfo.total_ram_bytes() is None or sysinfo.total_ram_bytes() > 2**28)
 
 

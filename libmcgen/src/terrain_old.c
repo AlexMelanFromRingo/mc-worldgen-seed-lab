@@ -283,7 +283,7 @@ int terrain_old_fill(McWorld *w, void *octx, int cx, int cz, uint16_t *blocks, P
                             if (st < 0) st = defb;
                             int ly = py - w->min_y;
                             if (ly >= 0 && ly < w->height) {
-                                blocks[((size_t)ly * 16 + (pz & 15)) * 16 + (px & 15)] = (uint16_t)st;
+                                if (st != g->st_air) blocks[((size_t)ly * 16 + (pz & 15)) * 16 + (px & 15)] = (uint16_t)st;   /* буфер залит воздухом в terrain_fill_chunk */
                                 if (oc->aq.sched && (g->state_cls[st] & 4)) ppmarks_add(marks, ly >> 4, px & 15, py & 15, pz & 15);
                             }
                         }

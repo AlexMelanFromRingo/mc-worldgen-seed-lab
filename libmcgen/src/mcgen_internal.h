@@ -179,6 +179,16 @@ void terrain_ctx_free(TerrainCtx *t);
 /* заполнение шумом одного чанка: blocks [y][z][x] (height мира), биомы в out_biomes (может быть NULL) */
 int veins_init(McWorld *w, char *err, size_t errlen);
 void veins_free(McWorld *w);
+/* Заливка буфера блоков воздухом. Если id воздуха 0, группы по 2048 клеток (4 КБ), где уже одни нули, только читаются: нетронутая память
+ * региона (calloc) остаётся нерезидентной, и воздух над рельефом не занимает ОЗУ во время генерации. Значения — те же, что у простой заливки. */
+static inline void blocks_fill_air(uint16_t *b, size_t n, uint16_t air) {
+    if (air) { for (size_t i = 0; i < n; i++) b[i] = air; return; }
+    for (size_t i = 0; i < n; i += 2048) {
+        size_t m = n - i < 2048 ? n - i : 2048, k = 0;
+        while (k < m && !b[i + k]) k++;
+        if (k < m) memset(b + i + k, 0, (m - k) * sizeof *b);
+    }
+}
 int terrain_fill_chunk(McWorld *w, TerrainCtx *t, int cx, int cz, uint16_t *blocks, char *err, size_t errlen);
 /* пометки пост-обработки жидкостей последнего заполненного чанка (ProtoChunk.markPosForPostProcessing) */
 const struct PPMarks *terrain_marks(const TerrainCtx *t);

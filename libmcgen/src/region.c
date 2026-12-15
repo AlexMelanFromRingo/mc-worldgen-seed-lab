@@ -17,6 +17,11 @@ void features_post_chunk(void *fw, McWorld *w, int cx, int cz);  /* feature_misc
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
+#include <fcntl.h>
+#endif
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #endif
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -25,12 +30,38 @@ void features_post_chunk(void *fw, McWorld *w, int cx, int cz);  /* feature_misc
 struct McRegion {
     McRegionInfo info;
     uint32_t stages;
-    uint16_t *blocks;      /* nx*nz*height*256 */
+    uint16_t *blocks;      /* nx*nz*height*256; память — прямо у ОС (big_zalloc), не из malloc */
+    size_t blocks_bytes;
     uint8_t *biomes;       /* nx*nz*(height/4)*16 */
     int16_t *hm;           /* nx*nz*4*256 */
     PPMarks *marks;        /* пометки пост-обработки жидкостей по чанкам */
     char *bents;           /* блок-сущности построек (баннеры с узорами) в области — JSON-массив (malloc), см. mcgen_region_block_entities */
 };
+
+/* Массив блоков региона берётся прямо у ОС (mmap / VirtualAlloc): страницы нулевые и выделяются физически только при первой записи — воздух над рельефом
+ * (id 0, не пишется, см. blocks_fill_air) памяти не занимает. Через calloc этого не гарантирует никто: Blender на Linux/macOS экспортирует свой jemalloc, и calloc
+ * из библиотеки внутри Blender обнулял все 13 ГБ области 256×256 чанков одним потоком (≈ 12 мин системного времени в WSL2 и все страницы резидентны). */
+static void *big_zalloc(size_t bytes) {
+    if (!bytes) bytes = 1;
+#if defined(_WIN32)
+    return VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#elif defined(__linux__) || defined(__APPLE__)
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+#else
+    return calloc(1, bytes);
+#endif
+}
+static void big_free(void *p, size_t bytes) {
+    if (!p) return;
+#if defined(_WIN32)
+    (void)bytes; VirtualFree(p, 0, MEM_RELEASE);
+#elif defined(__linux__) || defined(__APPLE__)
+    munmap(p, bytes ? bytes : 1);
+#else
+    (void)bytes; free(p);
+#endif
+}
 
 static int chunk_index(const McRegion *r, int cx, int cz);
 
@@ -44,15 +75,52 @@ static void region_trim_zero_pages(void *base, size_t bytes) {
     long psz = sysconf(_SC_PAGESIZE);
     if (psz < 4096 || (psz & (psz - 1))) return;
     uintptr_t a = ((uintptr_t)base + (uintptr_t)psz - 1) & ~((uintptr_t)psz - 1), e = ((uintptr_t)base + bytes) & ~((uintptr_t)psz - 1);
-    uintptr_t run = 0;
-    for (uintptr_t p = a; p + (uintptr_t)psz <= e; p += (uintptr_t)psz) {
-        const uint64_t *q = (const uint64_t *)p;
-        size_t k = 0, nw = (size_t)psz / 8;
-        while (k < nw && q[k] == 0) k++;
-        if (k == nw) { if (!run) run = p; }
-        else if (run) { madvise((void *)run, p - run, MADV_DONTNEED); run = 0; }
+    if (e <= a) return;
+    size_t npages = (size_t)((e - a) / (uintptr_t)psz);
+    /* Linux: /proc/self/pagemap (бит 63 — страница в памяти, 62 — в подкачке, 56 — отображена только этим процессом). Нетронутые страницы (их большинство:
+     * воздух над рельефом с id 0 не пишется, см. blocks_fill_air) не читаются и сами по себе не дают вызова madvise; вызов делается только для серии нулевых
+     * страниц, в которой есть страница, физически выделенная процессу (записанная нулями). Раньше каждая серия (≈ одна на чанк) давала madvise со сбросом TLB
+     * на всех ядрах: на 256×256 чанков это ≈ 10 мин системного времени в WSL2. Без pagemap (macOS, нет доступа) — прежний обход всех страниц. */
+    int fd = -1;
+#if defined(__linux__)
+    fd = open("/proc/self/pagemap", O_RDONLY);
+#endif
+    enum { BATCH = 4096 };
+    uint64_t *pm = fd >= 0 ? (uint64_t *)malloc(sizeof(uint64_t) * BATCH) : NULL;
+    uintptr_t run = 0; int priv = 0;
+    size_t calls = 0, freed = 0;
+    for (size_t i0 = 0; i0 < npages; i0 += BATCH) {
+        size_t m = npages - i0 < BATCH ? npages - i0 : BATCH;
+        int have = 0;
+#if defined(__linux__)
+        if (pm) { off_t off = (off_t)(a / (uintptr_t)psz + i0) * 8; have = pread(fd, pm, m * 8, off) == (ssize_t)(m * 8); }
+#endif
+        for (size_t k = 0; k < m; k++) {
+            uintptr_t p = a + (uintptr_t)(i0 + k) * (uintptr_t)psz;
+            uint64_t ent = have ? pm[k] : 0;
+            int present = have ? (int)((ent >> 63) & 1) : 1, swapped = have ? (int)((ent >> 62) & 1) : 0, own = have ? (int)((ent >> 56) & 1) : 1;
+            int zero = 1;
+            if (present || swapped) {                       /* в памяти или в подкачке: проверить содержимое; иначе страница не тронута — нули */
+                const uint64_t *q = (const uint64_t *)p;
+                size_t w = 0, nw = (size_t)psz / 8;
+                while (w < nw && q[w] == 0) w++;
+                zero = w == nw;
+            }
+            if (zero) {
+                if (!run) { run = p; priv = 0; }
+                if ((present && own) || swapped) priv = 1;
+            } else if (run) {
+                if (priv) { madvise((void *)run, p - run, MADV_DONTNEED); calls++; freed += (size_t)((p - run) / (uintptr_t)psz); }
+                run = 0;
+            }
+        }
     }
-    if (run) madvise((void *)run, (e - run) / (uintptr_t)psz * (uintptr_t)psz, MADV_DONTNEED);
+    if (run && priv) { madvise((void *)run, e - run, MADV_DONTNEED); calls++; freed += (size_t)((e - run) / (uintptr_t)psz); }
+    free(pm);
+#if defined(__linux__)
+    if (fd >= 0) close(fd);
+#endif
+    if (getenv("MCGEN_TRIM_STATS")) fprintf(stderr, "trim: %zu вызовов madvise, %zu страниц в сериях из %zu\n", calls, freed, npages);
 #else
     (void)base; (void)bytes;
 #endif
@@ -475,7 +543,8 @@ static int generate_impl(McWorld *w, int cx0, int cz0, int nx, int nz, uint32_t 
     r->info.cx0 = cx0; r->info.cz0 = cz0; r->info.nx = nx; r->info.nz = nz; r->info.min_y = w->min_y; r->info.height = w->height;
     r->stages = stages;
     size_t n = (size_t)nx * nz, H = (size_t)w->height;
-    r->blocks = calloc(n * H * 256, sizeof(uint16_t));
+    r->blocks_bytes = n * H * 256 * sizeof(uint16_t);
+    r->blocks = big_zalloc(r->blocks_bytes);
     r->biomes = calloc(n * (H / 4) * 16, 1);
     r->hm = calloc(n * 1024, sizeof(int16_t));
     r->marks = calloc(n, sizeof(PPMarks));
@@ -514,6 +583,9 @@ static int generate_impl(McWorld *w, int cx0, int cz0, int nx, int nz, uint32_t 
         if (cb) cb(ud, 0.99, "heightmaps");
         heightmaps_all(w, r, threads);
     }
+    /* пометки пост-обработки (ProtoChunk.markPosForPostProcessing) нужны только стадиям выше и растеканию жидкостей — после них их никто не читает;
+     * у декораций это десятки КБ на чанк (на 256×256 чанков — гигабайты), поэтому освобождаются до возврата региона */
+    for (size_t i = 0; i < n; i++) ppmarks_free(&r->marks[i]);
     r->bents = world_bent_json(w, cx0 * 16, cz0 * 16, (cx0 + nx) * 16, (cz0 + nz) * 16);
     if (w->g->st_air == 0) region_trim_zero_pages(r->blocks, n * H * 256 * sizeof(uint16_t));      /* воздух над поверхностью не держит физическую память */
 #if defined(__GLIBC__)
@@ -543,7 +615,7 @@ PPMarks *region_chunk_marks(McRegion *r, int cx, int cz) { int i = chunk_index(r
 void mcgen_region_free(McRegion *r) {
     if (!r) return;
     if (r->marks) for (int i = 0; i < r->info.nx * r->info.nz; i++) ppmarks_free(&r->marks[i]);
-    free(r->marks); free(r->blocks); free(r->biomes); free(r->hm); free(r->bents); free(r);
+    free(r->marks); big_free(r->blocks, r->blocks_bytes); free(r->biomes); free(r->hm); free(r->bents); free(r);
 }
 const char *mcgen_region_block_entities(const McRegion *r) { return r && r->bents ? r->bents : "[]"; }
 void mcgen_region_info(const McRegion *r, McRegionInfo *info) { if (r && info) *info = r->info; }

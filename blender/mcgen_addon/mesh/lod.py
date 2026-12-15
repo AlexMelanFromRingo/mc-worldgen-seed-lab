@@ -63,8 +63,9 @@ def _cell_colors(table, biome_colors, sid, ytop, biomes_flat, height, ox):
 
 
 def build_lod_group(table, biome_colors, blocks_by_chunk, biomes_by_chunk, chunk_keys, gk, n_per_obj, min_y, height, stride=2, scale=1.0,
-                    heights_cache=None, y_lo=0, y_hi=None, hide_water=False):
+                    heights_cache=None, y_lo=0, y_hi=None, hide_water=False, merge=True):
     """LOD-меш группы чанков `chunk_keys` (группа gk размером n_per_obj×n_per_obj). -> (pos float32 [n,4,3], col uint8 [n,4,4]).
+    merge — сливать соседние грани с одной высотой и цветом в прямоугольники (та же поверхность и те же цвета, граней в разы меньше).
 
     heights_cache — словарь ck -> (ytop, sid), общий для вызовов (чтобы не пересчитывать карты высот соседей)."""
     cache = heights_cache if heights_cache is not None else {}
@@ -145,46 +146,60 @@ def build_lod_group(table, biome_colors, blocks_by_chunk, biomes_by_chunk, chunk
                         have[gj + 1, gi + 1] = True
 
     pos_l, col_l = [], []
-    ys0 = 0.0
     inner = top[1:-1, 1:-1]
     present = inner >= 0
-    jj, ii = np.nonzero(present)
+    jj, ii = np.nonzero(present)                  # построчно: по jj, внутри ряда по ii
     if len(jj):
-        # верхние грани
-        x0 = ii * float(s)
-        z0 = jj * float(s)
         y = inner[jj, ii]
-        P = np.zeros((len(jj), 4, 3), dtype=np.float32)
-        P[:, 0] = np.stack([x0, y, z0], axis=1)
-        P[:, 1] = np.stack([x0, y, z0 + s], axis=1)
-        P[:, 2] = np.stack([x0 + s, y, z0 + s], axis=1)
-        P[:, 3] = np.stack([x0 + s, y, z0], axis=1)
+        c = col[jj, ii]
+        if merge:
+            # верхние грани: серии вдоль x с одной высотой и цветом, затем одинаковые серии соседних рядов — в прямоугольники
+            i0, i1, j0, j1, yr, cr = _merge_tops(jj, ii, y, c)
+        else:
+            i0, i1, j0, j1, yr, cr = ii, ii, jj, jj, y, c
+        x0, x1 = i0 * float(s), (i1 + 1) * float(s)
+        z0, z1 = j0 * float(s), (j1 + 1) * float(s)
+        P = np.zeros((len(x0), 4, 3), dtype=np.float32)
+        P[:, 0] = np.stack([x0, yr, z0], axis=1)
+        P[:, 1] = np.stack([x0, yr, z1], axis=1)
+        P[:, 2] = np.stack([x1, yr, z1], axis=1)
+        P[:, 3] = np.stack([x1, yr, z0], axis=1)
         pos_l.append(P)
-        c4 = np.zeros((len(jj), 4, 4), dtype=np.uint8)
-        c4[:, :, :3] = col[jj, ii][:, None, :]
+        c4 = np.zeros((len(x0), 4, 4), dtype=np.uint8)
+        c4[:, :, :3] = cr[:, None, :]
         c4[:, :, 3] = 255
         col_l.append(c4)
-        # боковые грани
+        # боковые грани (перепад к соседней ячейке); со слиянием — серии вдоль ребра с теми же верхом, низом и цветом
+        shade = (c.astype(np.float32) * SIDE_SHADE).astype(np.uint8)
         for d, (dj, di) in ((2, (-1, 0)), (3, (1, 0)), (4, (0, -1)), (5, (0, 1))):
             nb = top[1 + jj + dj, 1 + ii + di]
             hn = np.where(have[1 + jj + dj, 1 + ii + di], np.maximum(nb, 0.0), 0.0)
             m = y > hn + 1e-4
             if not m.any():
                 continue
-            xa, za, yt, yb = x0[m], z0[m], y[m], hn[m]
-            frm = np.stack([xa, yb, za], axis=1)
-            to = np.stack([xa + s, yt, za + s], axis=1)
-            Q = np.zeros((int(m.sum()), 4, 3), dtype=np.float32)
+            mj, mi, yt, yb, cs_ = jj[m], ii[m], y[m], hn[m], shade[m]
+            if merge:
+                a0, a1, bb, yt, yb, cs_ = _merge_sides(mj, mi, yt, yb, cs_, along_x=(dj != 0))
+                if dj != 0:
+                    fx0, fx1, fz0, fz1 = a0 * float(s), (a1 + 1) * float(s), bb * float(s), (bb + 1) * float(s)
+                else:
+                    fz0, fz1, fx0, fx1 = a0 * float(s), (a1 + 1) * float(s), bb * float(s), (bb + 1) * float(s)
+            else:
+                fx0, fx1, fz0, fz1 = mi * float(s), (mi + 1) * float(s), mj * float(s), (mj + 1) * float(s)
+            frm = np.stack([fx0, yb, fz0], axis=1)
+            to = np.stack([fx1, yt, fz1], axis=1)
+            k = len(fx0)
+            Q = np.zeros((k, 4, 3), dtype=np.float32)
             for v in range(4):
                 sel = FACE_VERTS[d][v]
                 Q[:, v, 0] = np.where(sel[0], to[:, 0], frm[:, 0])
                 Q[:, v, 1] = np.where(sel[1], to[:, 1], frm[:, 1])
                 Q[:, v, 2] = np.where(sel[2], to[:, 2], frm[:, 2])
             pos_l.append(Q)
-            cs = np.zeros((int(m.sum()), 4, 4), dtype=np.uint8)
-            cs[:, :, :3] = (col[jj, ii][m].astype(np.float32) * SIDE_SHADE).astype(np.uint8)[:, None, :]
-            cs[:, :, 3] = 255
-            col_l.append(cs)
+            cq = np.zeros((k, 4, 4), dtype=np.uint8)
+            cq[:, :, :3] = cs_[:, None, :]
+            cq[:, :, 3] = 255
+            col_l.append(cq)
     if not pos_l:
         return np.zeros((0, 4, 3), np.float32), np.zeros((0, 4, 4), np.uint8)
     P = np.concatenate(pos_l)
@@ -195,3 +210,44 @@ def build_lod_group(table, biome_colors, blocks_by_chunk, biomes_by_chunk, chunk
     out[:, :, 1] = -P[:, :, 2] * scale
     out[:, :, 2] = P[:, :, 1] * scale
     return out, C
+
+
+def _runs(brk):
+    """Начала и концы серий по маске разрывов (brk[0] истинен)."""
+    st = np.flatnonzero(brk)
+    en = np.r_[st[1:], len(brk)] - 1
+    return st, en
+
+
+def _merge_tops(jj, ii, y, c):
+    """Верхние грани ячеек (jj, ii построчно) -> прямоугольники (i0, i1, j0, j1, y, цвет): серии вдоль x одной высоты и цвета, затем
+    серии с теми же (i0, i1, y, цвет) в соседних рядах склеиваются. Покрытие и цвет каждой ячейки не меняются."""
+    n = len(jj)
+    brk = np.ones(n, dtype=bool)
+    brk[1:] = (jj[1:] != jj[:-1]) | (ii[1:] != ii[:-1] + 1) | (y[1:] != y[:-1]) | (c[1:] != c[:-1]).any(axis=1)
+    st, en = _runs(brk)
+    rj, r0, r1, ry, rc = jj[st], ii[st], ii[en], y[st], c[st]
+    o = np.lexsort((rj, rc[:, 2], rc[:, 1], rc[:, 0], ry, r1, r0))
+    rj, r0, r1, ry, rc = rj[o], r0[o], r1[o], ry[o], rc[o]
+    m = len(rj)
+    brk = np.ones(m, dtype=bool)
+    brk[1:] = (r0[1:] != r0[:-1]) | (r1[1:] != r1[:-1]) | (ry[1:] != ry[:-1]) | (rc[1:] != rc[:-1]).any(axis=1) | (rj[1:] != rj[:-1] + 1)
+    st, en = _runs(brk)
+    return r0[st], r1[st], rj[st], rj[en], ry[st], rc[st]
+
+
+def _merge_sides(mj, mi, yt, yb, c, along_x):
+    """Боковые грани одного направления -> серии вдоль ребра (a0, a1, b, верх, низ, цвет): вдоль x (грани север/юг, b = ряд jj)
+    либо вдоль z (запад/восток, b = столбец ii) с одинаковыми верхом, низом и цветом."""
+    if along_x:
+        a, b = mi, mj
+        o = np.lexsort((a, b))
+    else:
+        a, b = mj, mi
+        o = np.lexsort((a, b))
+    a, b, yt, yb, c = a[o], b[o], yt[o], yb[o], c[o]
+    n = len(a)
+    brk = np.ones(n, dtype=bool)
+    brk[1:] = (b[1:] != b[:-1]) | (a[1:] != a[:-1] + 1) | (yt[1:] != yt[:-1]) | (yb[1:] != yb[:-1]) | (c[1:] != c[:-1]).any(axis=1)
+    st, en = _runs(brk)
+    return a[st], a[en], b[st], yt[st], yb[st], c[st]

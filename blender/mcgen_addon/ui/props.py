@@ -339,13 +339,17 @@ class McGenSettings(PropertyGroup):
                                                                                        ('OPAQUE', 'Opaque', 'Solid water surface'),
                                                                                        ('HIDDEN', 'Hidden', 'No water (seabed visible)')],
                               default='TRANSLUCENT', update=_auto_update)
+    # номера пунктов явные: Blender хранит перечисление числом, и старые .blend (1/2/4/8 = 0…3) читаются как прежде
     chunks_per_object: EnumProperty(name='Chunks per object', description='Chunks merged into one Blender object (more = faster viewport, slower edits)',
-                                    items=[('1', '1 × 1', 'One object per chunk'), ('2', '2 × 2', '4 chunks per object'),
-                                           ('4', '4 × 4', '16 chunks per object'), ('8', '8 × 8', '64 chunks per object')], default='1', update=_auto_update)
+                                    items=[('AUTO', 'Auto', 'By the area size: one object per chunk up to 16 × 16 chunks, then 2 × 2, 4 × 4 and 8 × 8 for the largest areas', '', 4),
+                                           ('1', '1 × 1', 'One object per chunk', '', 0), ('2', '2 × 2', '4 chunks per object', '', 1),
+                                           ('4', '4 × 4', '16 chunks per object', '', 2), ('8', '8 × 8', '64 chunks per object', '', 3),
+                                           ('16', '16 × 16', '256 chunks per object', '', 5)], default='AUTO', update=_auto_update)
     greedy_merge: BoolProperty(name='Greedy merge', description='Merge flat faces into larger quads (tiled texture): about half the polygons and less memory, the picture is identical', default=True, update=_auto_update)
     lod_mode: EnumProperty(name='Distant LOD', description='Level of detail far from the display range',
-                           items=[('OFF', 'Off', 'Full detail everywhere'), ('HEIGHTMAP', 'Height map', 'Distant chunks as simplified height-map columns')],
-                           default='OFF', update=_auto_update)
+                           items=[('AUTO', 'Auto', 'Full detail when the scene fits in memory; for larger areas the height-map LOD beyond the range that fits (the voxels stay complete: edits and Full Detail Here work everywhere)', '', 2),
+                                  ('OFF', 'Off', 'Full detail everywhere', '', 0), ('HEIGHTMAP', 'Height map', 'Distant chunks as simplified height-map columns', '', 1)],
+                           default='AUTO', update=_auto_update)
     lod_near: IntProperty(name='Display range', description='Chunks around the area center shown in full detail (the rest uses the LOD)', default=16, min=1, max=512, soft_min=2, soft_max=64, update=_auto_update)
     pixel_style: EnumProperty(name='Texture style', description='Texture filtering of block textures', items=[('PIXEL', 'Pixel', 'Sharp pixels (closest filtering)'),
                                                                                                           ('SMOOTH', 'Smooth', 'Smooth (linear filtering)')],

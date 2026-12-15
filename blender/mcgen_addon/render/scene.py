@@ -690,7 +690,8 @@ class SceneBuilder:
         vs = self.vs
         pos, c = lod_mod.build_lod_group(self.table, self.biome_colors or self.table.biome_colors, self.blocks, self.biomes, chunks, gk, self._n(), self.min_y, self.height,
                                          stride=int(vs.lod_stride), scale=float(vs.scale), heights_cache=self._lod_heights,
-                                         y_lo=self._y_lo(), y_hi=self._y_hi(), hide_water=(vs.water_style == 'HIDDEN'))
+                                         y_lo=self._y_lo(), y_hi=self._y_hi(), hide_water=(vs.water_style == 'HIDDEN'),
+                                         merge=bool(vs.merge_flat))
         name = 'mc_lod_%d_%d' % gk
         mesh = bpy.data.meshes.new(name)
         p = self._link_part(g, 'lod', name, mesh, [self.material_lod or materials_mod.ensure_lod_material(vs.shading)], self._group_loc(gk), col)

@@ -443,6 +443,22 @@ class T04_Operators(unittest.TestCase):
         run_job('generate')
         self.assertEqual(len(self.objs()), 4)                  # 3×3 чанка по 2×2 -> 4 группы
 
+    def test_view_auto_resolution(self):
+        s = S()
+        self.assertEqual((s.chunks_per_object, s.lod_mode), ('AUTO', 'AUTO'))          # новые сцены: «Auto»
+        s.size_x = s.size_z = 3
+        v = dict(ops.collect_params(bpy.context.scene, None).view)
+        self.assertEqual((v['chunks_per_object'], v['lod_mode']), (1, 'OFF'))         # малая область: как раньше — объект на чанк, полная детализация
+        s.size_x = s.size_z = 256
+        v = dict(ops.collect_params(bpy.context.scene, None).view)
+        self.assertEqual(v['chunks_per_object'], 8)
+        self.assertEqual(v['lod_mode'], 'HEIGHTMAP')                                    # 4096×4096 блоков целиком в полной детализации не помещается
+        self.assertGreaterEqual(v['lod_near'], 2)
+        s.lod_mode = 'OFF'
+        self.assertEqual(dict(ops.collect_params(bpy.context.scene, None).view)['lod_mode'], 'OFF')   # явный выбор пользователя не переопределяется
+        s.lod_mode = 'AUTO'
+        s.size_x = s.size_z = 3
+
     def test_origin_offsets_objects(self):
         S().origin_x, S().origin_z = 32, -16
         run_job('generate')
@@ -674,6 +690,7 @@ class T04_Operators(unittest.TestCase):
     def test_cancel_midway_keeps_previous_scene(self):
         s = S()
         s.size_x = s.size_z = 2
+        s.chunks_per_object = '1'                                            # счёт объектов ниже — по одному на чанк («Auto» для 24×24 дал бы 2×2)
         run_job('generate')
         sess = jobs.session(bpy.context.scene.name)
         before = sess.region

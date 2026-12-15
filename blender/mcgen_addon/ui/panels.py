@@ -204,12 +204,33 @@ def draw_view(layout, context):
     col = layout.column()
     col.prop(s, 'lod_mode')
     sub = col.column()
-    sub.active = s.lod_mode != 'OFF'
+    sub.active = s.lod_mode == 'HEIGHTMAP'
     sub.prop(s, 'lod_near')
+    if s.lod_mode != 'OFF':
+        col.operator('mcgen.lod_focus', icon='PIVOT_CURSOR')
+    _draw_scene_estimate(layout, s)
     col = layout.column()
     col.prop(s, 'compute')
     layout.prop(s, 'auto_update')
     layout.prop(s, 'collection_name')
+
+
+def _draw_scene_estimate(layout, s):
+    """Расшифровка «Auto» (чанков на объект, граница полной детализации) и оценка сцены — до генерации, по размеру области и памяти."""
+    cx0, cz0, nx, nz = s.area_chunks()
+    cpo, mode, near = ops.resolve_view_auto(s, nx, nz)
+    faces, nbytes = sysinfo.scene_estimate(s.dimension, nx, nz, s.greedy_merge, mode, near, cpo)
+    box = layout.box()
+    col = box.column(align=True)
+    if s.chunks_per_object == 'AUTO':
+        col.label(text=iface_('Auto: {n} × {n} chunks per object').format(n=cpo), icon='OUTLINER_OB_GROUP_INSTANCE')
+    if mode == 'OFF':
+        col.label(text=iface_('Full detail everywhere'), icon='MESH_GRID')
+    else:
+        col.label(text=iface_('Full detail within {r} chunks of the center').format(r=near), icon='MESH_GRID')
+    col.label(text=iface_('Scene: about {f} M faces, {m}').format(f='%.1f' % (faces / 1e6), m=_fmt_bytes(nbytes)), icon='INFO')
+    if s.lod_mode == 'OFF' and faces > sysinfo.face_budget():
+        col.label(text=iface_('More than fits in memory: use Auto or Height map'), icon='ERROR')
 
 
 def draw_biome_preview(layout, context):

@@ -369,7 +369,7 @@ int terrain_column_states_ctx(McWorld *w, TerrainCtx *t, int bx, int bz, int *ou
 int terrain_fill_chunk(McWorld *w, TerrainCtx *t, int cx, int cz, uint16_t *blocks, char *err, size_t errlen) {
     const McGen *g = w->g;
     size_t tot = (size_t)w->height * 256;
-    for (size_t i = 0; i < tot; i++) blocks[i] = (uint16_t)g->st_air;
+    blocks_fill_air(blocks, tot, (uint16_t)g->st_air);
     ppmarks_clear(&t->marks);
     if (t->aq_ok) { aq_free(&t->aq); t->aq_ok = 0; }
     if (!g->newf) return terrain_old_fill(w, t->old, cx, cz, blocks, &t->marks, err, errlen);
@@ -407,7 +407,7 @@ int terrain_fill_chunk(McWorld *w, TerrainCtx *t, int cx, int cz, uint16_t *bloc
         if (dv > 0.0) { aq.sched = 0; st = defb; }
         else if (!aq.enabled || by > aq.skip_above_y) { aq.sched = 0; st = fluid_at(g, pick(&aq.pk, by), by); }
         else { st = aq_substance(&aq, cx * 16 + xx, by, cz * 16 + z, dv); if (st < 0) st = defb; }
-        blocks[((size_t)(by - w->min_y) * 16 + z) * 16 + xx] = (uint16_t)st;
+        if (st != g->st_air) blocks[((size_t)(by - w->min_y) * 16 + z) * 16 + xx] = (uint16_t)st;   /* столбец уже залит воздухом: запись воздуха не нужна (и не делает резидентной страницу) */
         if (aq.sched && (g->state_cls[st] & 4)) ppmarks_add(&t->marks, (by - w->min_y) >> 4, xx, by & 15, z);
     }
     sctx_release(x, dens);
